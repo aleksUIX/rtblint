@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.14.9 (2026-11-30)
+
+### Changed
+
+- **`sha2` 0.11.1 → 0.11.2**, **`jsonschema` 0.61.2 → 0.63.2**: dependency updates.
+
 ## 0.14.8 (2026-11-17)
 
 ### Changed

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.14.10 (2026-12-08)
+
+### Changed
+
+- **`sha2` 0.11.2 → 0.11.3**, **`http` 1.5.0 → 1.6.0**, **`jsonschema` 0.63.2 → 0.64.1**, **`serde_json` 1.0.154 → 1.0.157** (RUSTSEC-2026-0650, RUSTSEC-2026-0649, RUSTSEC-2026-0659), **`rustix` 1.1.4 → 1.1.6** (RUSTSEC-2026-0486), **`pin-project-lite` 0.2.17 → 0.2.19** (replaces yanked 0.2.17): dependency updates.
+
 ## 0.14.9 (2026-11-30)
 
 ### Changed

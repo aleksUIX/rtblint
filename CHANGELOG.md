@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.14.11 (2026-12-14)
+
+### Changed
+
+- **`serde` 1.0.229 → 1.0.230**, **`jsonschema` 0.64.1 → 0.65.0**, **`tonic` / `tonic-prost` / `tonic-prost-build` / `tonic-health` / `tonic-reflection` 0.14.9 → 0.14.10**: dependency updates.
+
 ## 0.14.10 (2026-12-08)
 
 ### Changed

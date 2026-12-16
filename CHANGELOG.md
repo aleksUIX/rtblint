@@ -7,6 +7,12 @@
 - **`adcom_list_names()`**: lists every AdCOM list in the validator registry, so callers can export the full registry with `adcom_list_values()`.
 - **`export_site_reference` example**: writes `field-reference.json` (every OpenRTB 2.x object and field across the tracked versions, with types, markers, list references, value sets, sections, paths, and matching versioned rules) and `adcom-lists.json`. These feed the field and enumerated-list pages on rtblint.org.
 
+## 0.14.11 (2026-12-14)
+
+### Changed
+
+- **`serde` 1.0.229 → 1.0.230**, **`jsonschema` 0.64.1 → 0.65.0**, **`tonic` / `tonic-prost` / `tonic-prost-build` / `tonic-health` / `tonic-reflection` 0.14.9 → 0.14.10**: dependency updates.
+
 ## 0.14.10 (2026-12-08)
 
 ### Changed

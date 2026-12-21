@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.14.12 (2026-12-21)
+
+### Changed
+
+- **`tokio` 1.54.1 → 1.54.2**, **`jsonschema` 0.65.0 → 0.66.1**, **`tonic` / `tonic-prost` / `tonic-prost-build` / `tonic-health` / `tonic-reflection` 0.14.10 → 0.14.11**: dependency updates.
+
 ## 0.14.11 (2026-12-14)
 
 ### Changed

@@ -27,9 +27,23 @@ jobs:
         env:
           SMITHERY_API_KEY: ${{ secrets.SMITHERY_API_KEY }}
         run: |
-          out=$(npx --yes @smithery/cli@latest mcp publish \
-            "https://rtblint.org/mcp" \
-            -n "aleksander/rtblint" 2>&1) && echo "$out" && exit 0
-          echo "$out"
-          echo "$out" | grep -qiE "namespace not found|already exists|duplicate|updating servers has been removed" && exit 0
-          exit 1
+          set -euo pipefail
+          publish_once() {
+            npx --yes @smithery/cli@latest mcp publish \
+              "https://rtblint.org/mcp" \
+              -n "aleksander/rtblint" 2>&1
+          }
+          for attempt in 1 2 3; do
+            if out="$(publish_once)"; then
+              echo "$out"
+              exit 0
+            fi
+            echo "$out"
+            echo "$out" | grep -qiE "namespace not found|already exists|duplicate|updating servers has been removed" && exit 0
+            echo "$out" | grep -qiE "connection error|econnreset|etimedout|socket hang up" || exit 1
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "Smithery connection error; retrying in 30s (attempt ${attempt}/3)"
+            sleep 30
+          done

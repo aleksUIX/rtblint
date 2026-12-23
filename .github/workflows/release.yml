@@ -156,16 +156,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the existing Smithery listing
+        run: curl --fail --silent --show-error --location --retry 2 --max-time 60 --output /dev/null https://smithery.ai/servers/aleksander/rtblint
+      - name: Check Smithery API availability
+        id: smithery
+        run: |
+          if [[ "$(date -u +%F)" < "2026-10-31" ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Smithery API and CLI publication retired on October 31, 2026. The public listing remains available; clients use https://rtblint.org/mcp directly."
+          fi
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        if: steps.smithery.outputs.publish == 'true'
         with:
           node-version: "20"
       - name: Publish to Smithery
+        if: steps.smithery.outputs.publish == 'true'
         env:
           SMITHERY_API_KEY: ${{ secrets.SMITHERY_API_KEY }}
         run: |
           set -euo pipefail
           publish_once() {
-            npx --yes @smithery/cli@latest mcp publish \
+            npx --yes @smithery/cli@4.11.1 mcp publish \
               "https://rtblint.org/mcp" \
               -n "aleksander/rtblint" 2>&1
           }

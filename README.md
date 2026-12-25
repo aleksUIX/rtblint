@@ -1,4 +1,6 @@
 # RTBlint
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-aleksuix-rtblint-d0062306/badge.svg)](https://www.tensorblock.co/mcp/servers/github-aleksuix-rtblint-d0062306)
+
 
 **OpenRTB linter.** Validates OpenRTB 2.x bid requests and bid responses against versioned IAB Tech Lab spec snapshots, from 2.0 through the monthly 2.6 releases (currently up to 2.6-202606).
 

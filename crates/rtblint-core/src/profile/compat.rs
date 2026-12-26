@@ -160,21 +160,6 @@ pub(crate) fn direct_native(profile: Profile, value: &Value, path: &str, issues:
     }
 }
 
-pub(crate) fn native_bid(profile: Profile, bid: &Map<String, Value>) -> Option<Map<String, Value>> {
-    if let Some(adm) = bid
-        .get("adm")
-        .and_then(Value::as_str)
-        .filter(|markup| !markup.trim().is_empty())
-    {
-        return native::parse_encoded_object(adm);
-    }
-    if adm_native(profile) {
-        bid.get("adm_native").and_then(native::parse_object_value)
-    } else {
-        None
-    }
-}
-
 pub(crate) fn interest_group_response(profile: Profile, response: &Map<String, Value>) -> bool {
     matches!(profile.as_str(), "bidswitch" | "bidswitch-supplier")
         && super::value_at(response, "ext.igbid")

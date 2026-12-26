@@ -349,6 +349,19 @@ pub fn apply_artf_mutations(request_input: &str, response_input: &str) -> ArtfAp
             continue;
         };
         let reading = MutationReading::of(mutation);
+        // Reject unusable operations before any helper creates parent objects.
+        if !matches!(
+            reading.operation,
+            Some("OPERATION_ADD" | "OPERATION_REPLACE" | "OPERATION_REMOVE")
+        ) || (reading.operation == Some("OPERATION_REMOVE")
+            && matches!(
+                reading.intent,
+                Some("ADJUST_DEAL_FLOOR" | "BID_SHADE" | "ADD_METRICS")
+            ))
+        {
+            skipped.push(index);
+            continue;
+        }
         let target = Target::parse(reading.path);
 
         let did_apply = match (reading.intent, target) {
@@ -1463,6 +1476,27 @@ fn apply_segments(bid_request: &mut Value, reading: &MutationReading<'_>) -> boo
         return false;
     };
 
+    if reading.operation == Some("OPERATION_REMOVE") {
+        let Some(data) = request
+            .get_mut("user")
+            .and_then(|user| user.get_mut("data"))
+            .and_then(Value::as_array_mut)
+        else {
+            return false;
+        };
+
+        for entry in data.iter_mut() {
+            if let Some(segments) = entry.get_mut("segment").and_then(Value::as_array_mut) {
+                segments.retain(|segment| {
+                    segment
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map_or(true, |id| !ids.iter().any(|proposed| proposed == id))
+                });
+            }
+        }
+        return true;
+    }
     let user = request
         .entry("user")
         .or_insert_with(|| json!({}))
@@ -1479,19 +1513,6 @@ fn apply_segments(bid_request: &mut Value, reading: &MutationReading<'_>) -> boo
     };
 
     match reading.operation {
-        Some("OPERATION_REMOVE") => {
-            for entry in data.iter_mut() {
-                if let Some(segments) = entry.get_mut("segment").and_then(Value::as_array_mut) {
-                    segments.retain(|segment| {
-                        segment
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map_or(true, |id| !ids.iter().any(|proposed| proposed == id))
-                    });
-                }
-            }
-            true
-        }
         Some("OPERATION_ADD") | Some("OPERATION_REPLACE") => {
             let segments: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
             if data.is_empty() {

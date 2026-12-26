@@ -17,6 +17,27 @@ python3 bench/run_bench.py --quick
 The runner needs only Python 3 (stdlib). It builds `target/release/rtblint`
 automatically if missing, and generates the fixtures on first run.
 
+## Measure the Rust core in process
+
+Run from the repository root. Regenerate fixtures when updating an older checkout.
+The DOOH fixture uses an array for `venuetype`.
+
+```bash
+python3 bench/generate_fixtures.py
+cargo bench --locked -p rtblint-core --bench validation > core.csv
+```
+
+The harness times the public library functions with JSON already in memory.
+It checks fixture validity before each case, doubles the batch size until a warmup
+takes at least 2 ms, then records nine batches. Divide `elapsed_ns` by `iterations`
+for each row and compare the median per case. Set `RTBLINT_FIXTURES` to reuse a
+specific fixture directory across builds.
+
+The run includes all 50 standalone fixtures, seven request/response pairs and
+an ARTF apply-and-revalidate case. The large deal case deliberately references
+the last of 10,000 deals on every bid. Report that stress case separately.
+For end-to-end batch performance, use `python3 bench/run_bench.py --batch --quick`.
+
 ## Fixtures
 
 `generate_fixtures.py` deterministically produces 50 OpenRTB payloads into
@@ -77,3 +98,20 @@ python3 bench/run_bench.py --quick
 A full 100k run takes roughly 20-40 minutes sequentially depending on the
 machine (large fixtures dominate); use `--jobs 8` to cut wall time when
 per-sample latency purity matters less.
+
+## RTBlint 0.15.0 results
+
+[Download the comparison CSV](results-v0.15.0.csv) for the 0.14.12 baseline
+(`eff3407`) and the 0.15.0 core changes. Both used the same harness and
+corrected fixtures on macOS arm64 with Rust 1.97.1. Four rounds alternated
+which build went first. Each case reports the median of its four round
+medians in microseconds. The first three rows sum fixture medians within
+each round, then take the median of those totals.
+
+Single-bid banner pairs took 28.0% less time. Native pairs took 34.0%
+less time with one asset and 40.8% less with 100 assets. The 50 standalone
+fixtures together changed by less than 0.1%. Individual results varied.
+The request with 10,000 blocked domains took 6.4% longer.
+
+The batch CLI ran 50 iterations per fixture over four rounds per build.
+Median throughput rose from 300.3 to 301.5 validations per second.

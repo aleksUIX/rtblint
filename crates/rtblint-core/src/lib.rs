@@ -145,16 +145,14 @@ pub fn validate_bid_response_with_profile(
 /// Validates an OpenRTB bid response payload against the bid request it
 /// answers.
 ///
-/// Runs the full single-payload response validation, then cross-checks the
-/// response against the request: every `bid.impid` must reference a request
-/// Imp, `bid.mtype` and sniffed `bid.adm` markup must match a media subtype
-/// that Imp offers, `dealid` is checked against the Imp's pmp deals, the
-/// response id must echo the request id, and seat and currency constraints
-/// (`wseat`/`bseat`/`cur`) are enforced.
+/// Runs full response validation and checks each bid against the originating
+/// impression. Each `bid.impid` must identify exactly one impression offering
+/// the bid's media type. Private auctions require a listed deal. The response
+/// must echo the request id and respect request and deal seat restrictions.
+/// Priced bids default to USD when the response omits `cur`.
 ///
-/// The request itself is not validated here; run
-/// [`validate_bid_request_for_version`] on it separately. An unparseable
-/// request is reported as `openrtb.pair.request_unusable`.
+/// Run [`validate_bid_request_for_version`] separately for a full request report.
+/// An unparseable request produces `openrtb.pair.request_unusable`.
 pub fn validate_bid_response_against_request(
     version: OpenRtbVersion,
     request_input: &str,

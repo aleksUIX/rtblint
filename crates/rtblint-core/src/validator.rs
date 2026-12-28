@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
@@ -6,6 +7,7 @@ use crate::{
     adcom_lists::adcom_list_by_name,
     canonical_adcom_object, canonical_field, canonical_object,
     dialect::{proto_declares_bool, snake_case_of_camel},
+    pair::RequestContext,
     path_status,
     profile::path_populated,
     version_rules::rule_path_leaves,
@@ -57,7 +59,15 @@ pub(crate) fn validate_bid_request(
     profile: Profile,
     input: &str,
 ) -> ValidationResult {
-    validate_payload(version, dialect, profile, input, PayloadKind::BidRequest)
+    validate_payload(
+        version,
+        dialect,
+        profile,
+        input,
+        PayloadKind::BidRequest,
+        &serde_json::from_str(input),
+        None,
+    )
 }
 
 pub(crate) fn validate_bid_response(
@@ -66,7 +76,15 @@ pub(crate) fn validate_bid_response(
     profile: Profile,
     input: &str,
 ) -> ValidationResult {
-    validate_payload(version, dialect, profile, input, PayloadKind::BidResponse)
+    validate_payload(
+        version,
+        dialect,
+        profile,
+        input,
+        PayloadKind::BidResponse,
+        &serde_json::from_str(input),
+        None,
+    )
 }
 
 /// OpenRTB 3.0 wraps everything in a single `openrtb` member.
@@ -82,12 +100,24 @@ const SUPPLY_CHAIN_VERSION: &str = "1.0";
 /// bug, since every hop has to be independently authorised to be buyable.
 const SUPPLY_CHAIN_LENGTH_CEILING: usize = 10;
 
-fn validate_payload(
+/// A paired response carries its request index down to each Bid. This lets the
+/// markup checks share a decoded native object without retaining it after the bid.
+#[derive(Clone, Copy)]
+struct Walk<'a> {
+    kind: PayloadKind,
+    walk_adcom: bool,
+    request: Option<&'a RequestContext<'a>>,
+    seat: Option<&'a str>,
+}
+
+pub(crate) fn validate_payload(
     version: OpenRtbVersion,
     dialect: Dialect,
     profile: Profile,
     input: &str,
     kind: PayloadKind,
+    parsed: &serde_json::Result<Value>,
+    request: Option<&RequestContext<'_>>,
 ) -> ValidationResult {
     if profile != Profile::Spec
         && (matches!(version.family(), crate::OpenRtbFamily::ThreeZero)
@@ -96,7 +126,15 @@ fn validate_payload(
                 PayloadKind::BidResponse => !profile.supports_response(),
             })
     {
-        let mut result = validate_payload(version, dialect, Profile::Spec, input, kind);
+        let mut result = validate_payload(
+            version,
+            dialect,
+            Profile::Spec,
+            input,
+            kind,
+            parsed,
+            request,
+        );
         result.issues.push(Issue {
             id: String::from("openrtb.profile.scope.unsupported"),
             severity: Severity::Warning,
@@ -109,11 +147,8 @@ fn validate_payload(
         });
         return result;
     }
-    if matches!(version.family(), crate::OpenRtbFamily::ThreeZero) {
-        return validate_layered_payload(version, dialect, profile, input, kind);
-    }
-
-    if canonical_object(version, kind.root_object()).is_none() {
+    let layered = matches!(version.family(), crate::OpenRtbFamily::ThreeZero);
+    if !layered && canonical_object(version, kind.root_object()).is_none() {
         return ValidationResult {
             valid: false,
             issues: vec![Issue {
@@ -131,7 +166,7 @@ fn validate_payload(
         };
     }
 
-    let value = match serde_json::from_str::<Value>(input) {
+    let value = match parsed {
         Ok(value) => value,
         Err(error) => {
             return ValidationResult {
@@ -163,6 +198,9 @@ fn validate_payload(
         };
     };
 
+    if layered {
+        return validate_layered_payload(version, dialect, profile, root, kind);
+    }
     let mut issues = Vec::new();
     if matches!(kind, PayloadKind::BidResponse) {
         crate::profile::compat::raw_response(profile, input, &mut issues);
@@ -171,19 +209,20 @@ fn validate_payload(
         version,
         dialect,
         profile,
-        kind,
+        Walk {
+            kind,
+            walk_adcom: true,
+            request,
+            seat: None,
+        },
         kind.root_object(),
         root,
         &mut Vec::new(),
         &mut String::new(),
-        true,
         &mut issues,
     );
 
-    ValidationResult {
-        valid: !issues.iter().any(|issue| issue.severity == Severity::Error),
-        issues,
-    }
+    finalize_result(issues)
 }
 
 /// OpenRTB 3.0 splits the transport layer (this catalog: Openrtb, Request,
@@ -196,41 +235,9 @@ fn validate_layered_payload(
     version: OpenRtbVersion,
     dialect: Dialect,
     profile: Profile,
-    input: &str,
+    root: &Map<String, Value>,
     kind: PayloadKind,
 ) -> ValidationResult {
-    let value = match serde_json::from_str::<Value>(input) {
-        Ok(value) => value,
-        Err(error) => {
-            return ValidationResult {
-                valid: false,
-                issues: vec![Issue {
-                    id: String::from("openrtb.payload.invalid_json"),
-                    severity: Severity::Error,
-                    message: format!("Invalid JSON payload: {error}"),
-                    path: None,
-                    section: None,
-                }],
-            };
-        }
-    };
-
-    let Some(root) = value.as_object() else {
-        return ValidationResult {
-            valid: false,
-            issues: vec![Issue {
-                id: String::from("openrtb.payload.root_not_object"),
-                severity: Severity::Error,
-                message: format!(
-                    "OpenRTB {}s must be JSON objects at the top level.",
-                    kind.label()
-                ),
-                path: None,
-                section: None,
-            }],
-        };
-    };
-
     let envelope_section = canonical_object(version, ENVELOPE_OBJECT).map(|object| object.section);
     let mut issues = Vec::new();
 
@@ -275,12 +282,16 @@ fn validate_layered_payload(
         version,
         dialect,
         profile,
-        kind,
+        Walk {
+            kind,
+            walk_adcom,
+            request: None,
+            seat: None,
+        },
         ENVELOPE_OBJECT,
         envelope,
         &mut vec![ENVELOPE_MEMBER],
         &mut instance_path,
-        walk_adcom,
         &mut issues,
     );
 
@@ -399,14 +410,19 @@ fn validate_known_object<'a>(
     version: OpenRtbVersion,
     dialect: Dialect,
     profile: Profile,
-    kind: PayloadKind,
+    mut walk: Walk<'a>,
     object_name: &str,
     object: &'a Map<String, Value>,
     logical_segments: &mut Vec<&'a str>,
     instance_path: &mut String,
-    walk_adcom: bool,
     issues: &mut Vec<Issue>,
 ) {
+    let Walk {
+        kind, walk_adcom, ..
+    } = walk;
+    if walk.request.is_some() && object_name == "SeatBid" {
+        walk.seat = object.get("seat").and_then(Value::as_str);
+    }
     let Some(definition) = canonical_object(version, object_name) else {
         return;
     };
@@ -421,8 +437,8 @@ fn validate_known_object<'a>(
         validate_object_semantics(
             version,
             profile,
-            object_name,
-            definition.section,
+            walk,
+            definition,
             object,
             instance_path,
             issues,
@@ -652,12 +668,11 @@ fn validate_known_object<'a>(
                         version,
                         dialect,
                         profile,
-                        kind,
+                        walk,
                         child_object_name,
                         value.as_object().expect("checked object shape"),
                         logical_segments,
                         instance_path,
-                        walk_adcom,
                         issues,
                     );
                 }
@@ -679,12 +694,11 @@ fn validate_known_object<'a>(
                                 version,
                                 dialect,
                                 profile,
-                                kind,
+                                walk,
                                 child_object_name,
                                 item_object,
                                 logical_segments,
                                 instance_path,
-                                walk_adcom,
                                 issues,
                             );
                             instance_path.truncate(item_path_length);
@@ -701,8 +715,8 @@ fn validate_known_object<'a>(
     validate_object_semantics(
         version,
         profile,
-        object_name,
-        definition.section,
+        walk,
+        definition,
         object,
         instance_path,
         issues,
@@ -921,12 +935,14 @@ fn validate_integer_against_value_set(
 fn validate_object_semantics(
     version: OpenRtbVersion,
     profile: Profile,
-    object_name: &str,
-    object_section: &str,
+    walk: Walk<'_>,
+    definition: &crate::StaticObject,
     object: &Map<String, Value>,
     instance_path: &str,
     issues: &mut Vec<Issue>,
 ) {
+    let object_name = definition.name;
+    let object_section = definition.section;
     validate_generic_exclusive_pairs(profile, object, instance_path, object_section, issues);
 
     let adcom_object = matches!(version.family(), crate::OpenRtbFamily::ThreeZero)
@@ -944,14 +960,26 @@ fn validate_object_semantics(
         "BidResponse" => {
             validate_bid_response_semantics(profile, object, instance_path, object_section, issues)
         }
-        "Bid" => validate_bid_semantics(
-            version,
-            profile,
-            object,
-            instance_path,
-            object_section,
-            issues,
-        ),
+        "Bid" => {
+            let markup = validate_bid_semantics(
+                version,
+                profile,
+                object,
+                instance_path,
+                object_section,
+                issues,
+            );
+            if let Some(request) = walk.request {
+                request.check_bid(
+                    walk.seat,
+                    object,
+                    instance_path,
+                    object_section,
+                    markup.as_ref(),
+                    issues,
+                );
+            }
+        }
         "Imp" => validate_imp_semantics(profile, object, instance_path, object_section, issues),
         "Video" if !adcom_object => {
             validate_video_semantics(object, instance_path, object_section, issues)
@@ -1173,6 +1201,18 @@ fn validate_generic_exclusive_pairs(
     }
 }
 
+pub(crate) fn duplicate_imp_id(version: OpenRtbVersion, index: usize, id: &str) -> Issue {
+    Issue {
+        id: "openrtb.imp.id_duplicate".into(),
+        severity: Severity::Error,
+        message: format!(
+            "Impression id {id:?} is repeated. Each bid must identify a single impression."
+        ),
+        path: Some(format!("imp[{index}].id")),
+        section: canonical_object(version, "Imp").map(|o| o.section.to_owned()),
+    }
+}
+
 fn validate_bid_request_semantics(
     version: OpenRtbVersion,
     profile: Profile,
@@ -1181,6 +1221,21 @@ fn validate_bid_request_semantics(
     section: &str,
     issues: &mut Vec<Issue>,
 ) {
+    if let Some(imps) = object
+        .get("imp")
+        .and_then(Value::as_array)
+        .filter(|imps| imps.len() > 1)
+    {
+        let mut seen = HashSet::with_capacity(imps.len());
+        for (index, imp) in imps.iter().enumerate() {
+            if let Some(id) = imp.get("id").and_then(Value::as_str) {
+                if !seen.insert(id) {
+                    issues.push(duplicate_imp_id(version, index, id));
+                }
+            }
+        }
+    }
+
     let media_contexts = ["site", "app", "dooh"]
         .into_iter()
         .filter(|field| object.contains_key(*field))
@@ -1287,42 +1342,53 @@ fn validate_bid_response_semantics(
     }
 }
 
-/// How `bid.adm` markup classifies after content sniffing. Parsing is cheap
-/// for non-JSON markup: serde fails on the first byte of XML or HTML, so
-/// only genuine JSON payloads (native responses) are parsed in full.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Keep the decoded native payload for standalone and paired checks.
 pub(crate) enum AdmMarkup {
-    /// Parses to a JSON string: the markup was JSON-encoded twice.
     DoubleEncodedJson,
-    /// Parses to a JSON object: a native response payload (bare Native
-    /// Markup Response or the documented `{"native": {...}}` root).
-    NativeJson,
-    /// Parses as JSON but to neither a string nor an object.
+    NativeJson(&'static str, Map<String, Value>),
     OtherJson,
-    /// XML with a VAST or DAAST document root.
     Vast,
-    /// Starts with `<` but is not recognizably VAST/DAAST (HTML, other XML).
     OtherMarkup,
-    /// Anything else: JavaScript, a bare URL, free text.
     Other,
 }
 
-pub(crate) fn classify_adm(adm: &str) -> AdmMarkup {
-    match serde_json::from_str::<Value>(adm) {
-        Ok(Value::String(_)) => return AdmMarkup::DoubleEncodedJson,
-        Ok(Value::Object(_)) => return AdmMarkup::NativeJson,
-        Ok(_) => return AdmMarkup::OtherJson,
-        Err(_) => {}
-    }
-
-    if adm.trim_start().starts_with('<') {
-        if adm.contains("<VAST") || adm.contains("<DAAST") {
+fn classify_adm(adm: &str) -> AdmMarkup {
+    let markup = adm.trim_start_matches('\u{feff}').trim_start();
+    if markup.starts_with('<') {
+        return if has_vast_root(markup) {
             AdmMarkup::Vast
         } else {
             AdmMarkup::OtherMarkup
+        };
+    }
+    match serde_json::from_str::<Value>(adm) {
+        Ok(Value::String(_)) => AdmMarkup::DoubleEncodedJson,
+        Ok(Value::Object(fields)) => {
+            AdmMarkup::NativeJson("adm", crate::native::unwrap_native_root(fields))
         }
-    } else {
-        AdmMarkup::Other
+        Ok(_) => AdmMarkup::OtherJson,
+        Err(_) => AdmMarkup::Other,
+    }
+}
+
+/// Sniff only the first element, skipping XML declarations, instructions and comments.
+fn has_vast_root(mut text: &str) -> bool {
+    loop {
+        let rest = if let Some(body) = text.strip_prefix("<?") {
+            body.split_once("?>")
+        } else if let Some(body) = text.strip_prefix("<!--") {
+            body.split_once("-->")
+        } else {
+            return ["<VAST", "<DAAST"].iter().any(|tag| {
+                text.strip_prefix(tag)
+                    .and_then(|tail| tail.as_bytes().first())
+                    .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/'))
+            });
+        };
+        let Some((_, tail)) = rest else {
+            return false;
+        };
+        text = tail.trim_start();
     }
 }
 
@@ -1337,7 +1403,7 @@ fn validate_bid_semantics(
     instance_path: &str,
     section: &str,
     issues: &mut Vec<Issue>,
-) {
+) -> Option<AdmMarkup> {
     crate::macros::validate_bid_macros(object, instance_path, issues);
     crate::privacy_signals::validate_bid_dsa(object, instance_path, issues);
     if let Some(skadn) = extension_object(object, "skadn") {
@@ -1349,6 +1415,7 @@ fn validate_bid_semantics(
         );
     }
 
+    let adm = object.get("adm").and_then(Value::as_str);
     if crate::profile::compat::adm_native(profile) {
         if let Some(root) = object
             .get("adm_native")
@@ -1359,15 +1426,16 @@ fn validate_bid_semantics(
                 &join_instance_path(instance_path, "adm_native"),
                 issues,
             );
+            if adm.map_or(true, |text| text.trim().is_empty()) {
+                return Some(AdmMarkup::NativeJson("adm_native", root));
+            }
         }
     }
-    let Some(adm) = object.get("adm").and_then(Value::as_str) else {
-        return;
-    };
+    let adm = adm?;
     let adm_path = join_instance_path(instance_path, "adm");
     let markup = classify_adm(adm);
 
-    if markup == AdmMarkup::DoubleEncodedJson {
+    if matches!(markup, AdmMarkup::DoubleEncodedJson) {
         issues.push(Issue {
             id: String::from("openrtb.bid.adm.double_encoded"),
             severity: Severity::Error,
@@ -1383,7 +1451,7 @@ fn validate_bid_semantics(
     let mtype = object.get("mtype").and_then(integer_value);
     match mtype {
         Some(1) => {
-            if markup == AdmMarkup::NativeJson {
+            if matches!(markup, AdmMarkup::NativeJson(..)) {
                 issues.push(Issue {
                     id: String::from("openrtb.bid.adm.markup_type_mismatch"),
                     severity: Severity::Error,
@@ -1403,7 +1471,7 @@ fn validate_bid_semantics(
                 "mtype 3 declares audio markup (VAST or DAAST XML)"
             };
             match markup {
-                AdmMarkup::NativeJson | AdmMarkup::OtherJson => issues.push(Issue {
+                AdmMarkup::NativeJson(..) | AdmMarkup::OtherJson => issues.push(Issue {
                     id: String::from("openrtb.bid.adm.markup_type_mismatch"),
                     severity: Severity::Error,
                     message: format!("{declared}, but adm is a JSON payload."),
@@ -1428,7 +1496,7 @@ fn validate_bid_semantics(
             }
         }
         Some(4) => match markup {
-            AdmMarkup::NativeJson | AdmMarkup::DoubleEncodedJson => {}
+            AdmMarkup::NativeJson(..) | AdmMarkup::DoubleEncodedJson => {}
             _ => issues.push(Issue {
                 id: String::from("openrtb.bid.adm.native_not_json"),
                 severity: Severity::Error,
@@ -1462,11 +1530,12 @@ fn validate_bid_semantics(
         }
     }
 
-    if markup == AdmMarkup::NativeJson && matches!(mtype, Some(4) | None) {
-        if let Some(root) = crate::native::parse_encoded_object(adm) {
-            crate::native::validate_markup_response(&root, &adm_path, issues);
+    if let AdmMarkup::NativeJson(_, root) = &markup {
+        if matches!(mtype, Some(4) | None) {
+            crate::native::validate_markup_response(root, &adm_path, issues);
         }
     }
+    Some(markup)
 }
 
 fn validate_imp_semantics(
@@ -1825,33 +1894,38 @@ fn validate_native_semantics(
                     section: Some(String::from(section)),
                 });
             }
-            if let Some(root) = crate::native::parse_encoded_object(request_raw) {
-                let ver = root
-                    .get("ver")
-                    .and_then(Value::as_str)
-                    .or_else(|| object.get("ver").and_then(Value::as_str));
-                if matches!(
+            let root = crate::native::unwrap_native_root(fields);
+            let ver = root
+                .get("ver")
+                .and_then(Value::as_str)
+                .or_else(|| object.get("ver").and_then(Value::as_str));
+            if matches!(
+                profile,
+                Profile::GoogleAuthorizedBuyers | Profile::DigitalTurbine
+            ) {
+                crate::profile::push_profile_semantics(
                     profile,
-                    Profile::GoogleAuthorizedBuyers | Profile::DigitalTurbine
-                ) {
-                    crate::profile::push_profile_semantics(
-                        profile,
-                        "NativeRequest",
-                        &root,
-                        &request_path,
-                        issues,
-                    );
-                }
-                crate::native::validate_markup_request(
+                    "NativeRequest",
                     &root,
                     &request_path,
-                    ver,
-                    profile.native_request_asset_id_required(),
                     issues,
                 );
             }
+            crate::native::validate_markup_request(
+                &root,
+                &request_path,
+                ver,
+                profile.native_request_asset_id_required(),
+                issues,
+            );
         }
-        Ok(_) => {}
+        Ok(_) => issues.push(Issue {
+            id: String::from("openrtb.type.mismatch"),
+            severity: Severity::Error,
+            message: String::from("native.request must decode to a Native Markup Request object."),
+            path: Some(request_path),
+            section: Some(String::from(section)),
+        }),
         Err(_) => {
             issues.push(Issue {
                 id: String::from("openrtb.native.request.unparseable"),

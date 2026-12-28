@@ -180,7 +180,7 @@ impl NativeAssetKind {
     fn from_object(asset: &Map<String, Value>) -> Option<Self> {
         let mut found = None;
         for key in ASSET_KEYS {
-            if asset.contains_key(key) {
+            if asset.get(key).is_some_and(Value::is_object) {
                 if found.is_some() {
                     return None;
                 }
@@ -217,30 +217,28 @@ pub(crate) struct NativeRequestIndex {
 /// `{"native": {...}}` root when present.
 pub(crate) fn parse_encoded_object(encoded: &str) -> Option<Map<String, Value>> {
     let value: Value = serde_json::from_str(encoded).ok()?;
-    unwrap_native_root(value)
+    match value {
+        Value::Object(fields) => Some(unwrap_native_root(fields)),
+        _ => None,
+    }
 }
 
 /// Decode a documented object-form or string-form Native envelope.
 pub(crate) fn parse_object_value(value: &Value) -> Option<Map<String, Value>> {
     match value {
         Value::String(encoded) => parse_encoded_object(encoded),
-        Value::Object(_) => unwrap_native_root(value.clone()),
+        Value::Object(fields) => Some(unwrap_native_root(fields.clone())),
         _ => None,
     }
 }
 
-fn unwrap_native_root(value: Value) -> Option<Map<String, Value>> {
-    match value {
-        Value::Object(mut fields) => {
-            if fields.len() == 1 {
-                if let Some(Value::Object(inner)) = fields.remove("native") {
-                    return Some(inner);
-                }
-            }
-            Some(fields)
+pub(crate) fn unwrap_native_root(mut fields: Map<String, Value>) -> Map<String, Value> {
+    if fields.len() == 1 {
+        if let Some(Value::Object(inner)) = fields.remove("native") {
+            return inner;
         }
-        _ => None,
     }
+    fields
 }
 
 pub(crate) fn index_markup_request(request: &Map<String, Value>) -> NativeRequestIndex {
@@ -260,6 +258,36 @@ pub(crate) fn index_markup_request(request: &Map<String, Value>) -> NativeReques
         }
     }
     index
+}
+
+fn asset_object<'a>(
+    asset: &'a Value,
+    path: &str,
+    section: &'static str,
+    issues: &mut Vec<Issue>,
+) -> Option<&'a Map<String, Value>> {
+    let Some(object) = asset.as_object() else {
+        issues.push(issue(
+            "openrtb.type.mismatch",
+            Severity::Error,
+            String::from("A native asset must be an object."),
+            path.to_owned(),
+            section,
+        ));
+        return None;
+    };
+    for key in ASSET_KEYS {
+        if object.get(key).is_some_and(|value| !value.is_object()) {
+            issues.push(issue(
+                "openrtb.type.mismatch",
+                Severity::Error,
+                format!("Native asset {key} must be an object."),
+                join_path(path, key),
+                section,
+            ));
+        }
+    }
+    Some(object)
 }
 
 pub(crate) fn validate_markup_request(
@@ -309,7 +337,7 @@ pub(crate) fn validate_markup_request(
     let mut seen_ids: HashSet<i64> = HashSet::new();
     for (index, asset) in assets.iter().enumerate() {
         let asset_path = format!("{instance_path}.assets[{index}]");
-        let Some(asset) = asset.as_object() else {
+        let Some(asset) = asset_object(asset, &asset_path, SECTION_REQUEST, issues) else {
             continue;
         };
         validate_request_asset(asset, &asset_path, &mut seen_ids, require_asset_id, issues);
@@ -546,10 +574,10 @@ pub(crate) fn validate_markup_response(
         return;
     };
     for (index, asset) in assets.iter().enumerate() {
-        let Some(asset) = asset.as_object() else {
+        let asset_path = format!("{instance_path}.assets[{index}]");
+        let Some(asset) = asset_object(asset, &asset_path, SECTION_RESPONSE, issues) else {
             continue;
         };
-        let asset_path = format!("{instance_path}.assets[{index}]");
         validate_response_asset(asset, &asset_path, issues);
     }
 }
@@ -656,7 +684,7 @@ pub(crate) fn validate_response_against_request(
         return;
     };
 
-    let mut seen: HashMap<i64, NativeAssetKind> = HashMap::new();
+    let mut seen = HashSet::new();
     for (index, asset) in assets.iter().enumerate() {
         let Some(asset) = asset.as_object() else {
             continue;
@@ -690,14 +718,14 @@ pub(crate) fn validate_response_against_request(
                             SECTION_RESPONSE,
                         ));
                     }
-                    seen.insert(id, actual);
+                    seen.insert(id);
                 }
             }
         }
     }
 
     for id in &request.required {
-        if !seen.contains_key(id) {
+        if !seen.contains(id) {
             issues.push(issue(
                 "openrtb.native.asset.required_missing",
                 Severity::Error,

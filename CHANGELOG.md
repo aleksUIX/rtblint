@@ -7,6 +7,27 @@
 - **`adcom_list_names()`**: lists every AdCOM list in the validator registry, so callers can export the full registry with `adcom_list_values()`.
 - **`export_site_reference` example**: writes `field-reference.json` (every OpenRTB 2.x object and field across the tracked versions, with types, markers, list references, value sets, sections, paths, and matching versioned rules) and `adcom-lists.json`. These feed the field and enumerated-list pages on rtblint.org.
 
+## 0.15.0 (2026-12-26)
+
+### Fixed
+
+- Reject duplicate impression IDs and avoid choosing a match by array order.
+  Unity and Vungle pair checks warn and defer ambiguous comparisons.
+- Check private auction eligibility, deal seat restrictions and the USD
+  default for priced bids with no response currency.
+- Reject malformed native requests, assets and subtypes. Check protobuf
+  native bids against the offered media even when `mtype` is absent.
+- Detect VAST and DAAST at the document root. Ignore tags in comments
+  and nested HTML.
+- Skip ARTF mutations with missing, unknown or unspecified operations before
+  changing the auction. Segment removal no longer creates absent containers.
+
+### Changed
+
+- Pair validation reuses the parsed response and decoded native markup.
+  Multi-bid responses use an index for long deal lists.
+- Add an in-process Rust benchmark for standalone payloads, pairs and ARTF.
+
 ## 0.14.12 (2026-12-21)
 
 ### Changed

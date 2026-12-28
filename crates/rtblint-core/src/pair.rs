@@ -3,17 +3,20 @@
 //!
 //! This is the two-pass validator the single-payload walk cannot be: pass
 //! one indexes the request (imp ids, offered media subtypes, deal ids, seat
-//! constraints, allowed currencies), pass two runs the normal response
-//! validation and then checks every bid against the imp it references.
+//! constraints, allowed currencies). Pass two checks each bid against its
+//! impression during response validation, then checks response-wide fields.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 
 use serde_json::{Map, Value};
 
 use crate::{
     canonical_object,
     native::{self, NativeRequestIndex},
-    validator::{classify_adm, finalize_result, integer_value, validate_bid_response, AdmMarkup},
+    validator::{
+        duplicate_imp_id, finalize_result, integer_value, validate_bid_response, validate_payload,
+        AdmMarkup, PayloadKind,
+    },
     Dialect, Issue, OpenRtbVersion, Profile, Severity,
 };
 
@@ -24,12 +27,11 @@ pub(crate) fn validate_bid_response_against_request(
     request_input: &str,
     response_input: &str,
 ) -> crate::ValidationResult {
-    let mut result = validate_bid_response(version, dialect, profile, response_input);
-
     // The cross-checks are written against 2.x shapes (imp ids, media
     // subtypes, pmp deals). A 3.0 pair validates layer by layer instead, and
     // silently skipping would look like the checks had passed.
     if matches!(version.family(), crate::OpenRtbFamily::ThreeZero) {
+        let mut result = validate_bid_response(version, dialect, profile, response_input);
         result.issues.push(Issue {
             id: String::from("openrtb.pair.unsupported_version"),
             severity: Severity::Warning,
@@ -44,45 +46,53 @@ pub(crate) fn validate_bid_response_against_request(
         return finalize_result(result.issues);
     }
 
-    let request_value = match serde_json::from_str::<Value>(request_input) {
-        Ok(value) => value,
+    let parsed = serde_json::from_str::<Value>(response_input);
+    let response = parsed.as_ref().ok().and_then(Value::as_object);
+    let request_value = serde_json::from_str::<Value>(request_input);
+    let mut pair_issues = Vec::new();
+    let request = match &request_value {
+        Ok(Value::Object(request)) => Some(request),
+        Ok(_) => {
+            pair_issues.push(request_unusable(String::from(
+                "The bid request supplied for cross-validation is not a JSON object.",
+            )));
+            None
+        }
         Err(error) => {
-            result.issues.push(request_unusable(format!(
+            pair_issues.push(request_unusable(format!(
                 "The bid request supplied for cross-validation is not valid JSON: {error}"
             )));
-            return finalize_result(result.issues);
+            None
         }
     };
-    let Some(request) = request_value.as_object() else {
-        result.issues.push(request_unusable(String::from(
-            "The bid request supplied for cross-validation is not a JSON object.",
-        )));
-        return finalize_result(result.issues);
-    };
-
-    // The response walk already reported unparseable or non-object
-    // responses; cross-checks simply have nothing to add then.
-    let Ok(response_value) = serde_json::from_str::<Value>(response_input) else {
-        return result;
-    };
-    let Some(response) = response_value.as_object() else {
-        return result;
-    };
-
     // DV360 uses id 0 for its documented invalid-request no-bid response.
-    if profile.is_error_response(response) {
-        return finalize_result(result.issues);
-    }
-
-    let context = RequestContext::index(dialect, profile, request);
-    cross_validate(
+    let pair = request
+        .zip(response)
+        .filter(|(_, response)| !profile.is_error_response(response));
+    let context = pair.map(|(request, response)| {
+        RequestContext::index(
+            version,
+            dialect,
+            profile,
+            request,
+            response,
+            &mut pair_issues,
+        )
+    });
+    let mut result = validate_payload(
         version,
         dialect,
         profile,
-        &context,
-        response,
-        &mut result.issues,
+        response_input,
+        PayloadKind::BidResponse,
+        &parsed,
+        context.as_ref(),
     );
+    result.issues.extend(pair_issues);
+    let (Some((request, response)), Some(context)) = (pair, context) else {
+        return finalize_result(result.issues);
+    };
+    cross_validate(version, &context, response, &mut result.issues);
     crate::profile::push_profile_pair(profile, request, response, &mut result.issues);
     finalize_result(result.issues)
 }
@@ -98,13 +108,15 @@ fn request_unusable(message: String) -> Issue {
 }
 
 /// Pass one: everything the response side needs to know about the request.
-struct RequestContext<'a> {
+pub(crate) struct RequestContext<'a> {
+    dialect: Dialect,
     id: Option<&'a str>,
     /// `None` when the request does not restrict currencies.
     currencies: Option<Vec<&'a str>>,
     wseat: Option<Vec<&'a str>>,
     bseat: Option<Vec<&'a str>>,
-    imps: HashMap<&'a str, ImpContext<'a>>,
+    // A repeated id cannot be paired unambiguously.
+    imps: HashMap<&'a str, Option<ImpContext<'a>>>,
 }
 
 struct ImpContext<'a> {
@@ -113,18 +125,67 @@ struct ImpContext<'a> {
     audio: bool,
     native: bool,
     native_assets: NativeRequestIndex,
-    /// `Some` when the imp carries a pmp object; the vec holds its deal ids.
-    deal_ids: Option<Vec<&'a str>>,
+    private: bool,
+    deals: Option<Deals<'a>>,
+}
+
+enum Deals<'a> {
+    List(&'a [Value]),
+    Index(HashMap<&'a str, &'a Value>),
+}
+
+impl<'a> Deals<'a> {
+    fn new(deals: &'a [Value], multiple_bids: bool) -> Self {
+        // Don't build a hash table for a single lookup or a short list.
+        if !multiple_bids || deals.len() <= 16 {
+            return Self::List(deals);
+        }
+        let mut index = HashMap::with_capacity(deals.len());
+        for deal in deals {
+            if let Some(id) = deal.get("id").and_then(Value::as_str) {
+                index.entry(id).or_insert(deal);
+            }
+        }
+        Self::Index(index)
+    }
+
+    fn get(&self, id: &str) -> Option<&Value> {
+        match self {
+            Self::List(deals) => deals
+                .iter()
+                .find(|deal| deal.get("id").and_then(Value::as_str) == Some(id)),
+            Self::Index(index) => index.get(id).copied(),
+        }
+    }
 }
 
 impl<'a> RequestContext<'a> {
-    fn index(dialect: Dialect, profile: Profile, request: &'a Map<String, Value>) -> Self {
+    fn index(
+        version: OpenRtbVersion,
+        dialect: Dialect,
+        profile: Profile,
+        request: &'a Map<String, Value>,
+        response: &Map<String, Value>,
+        issues: &mut Vec<Issue>,
+    ) -> Self {
         let mut imps = HashMap::new();
-        for imp in request
+        let multiple_bids = response
+            .get("seatbid")
+            .and_then(Value::as_array)
+            .is_some_and(|seats| {
+                seats.len() > 1
+                    || seats
+                        .first()
+                        .and_then(|seat| seat.get("bid"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|bids| bids.len() > 1)
+            });
+        for (index, imp) in request
             .get("imp")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+            .enumerate()
         {
             let Some(imp) = imp.as_object() else {
                 continue;
@@ -132,14 +193,40 @@ impl<'a> RequestContext<'a> {
             let Some(imp_id) = imp.get("id").and_then(Value::as_str) else {
                 continue;
             };
-
-            let deal_ids = imp.get("pmp").and_then(Value::as_object).map(|pmp| {
-                pmp.get("deals")
+            let entry = match imps.entry(imp_id) {
+                Entry::Occupied(mut slot) => {
+                    slot.insert(None);
+                    let mut issue = duplicate_imp_id(version, index, imp_id);
+                    // These profiles defer comparisons when a bid cannot be attributed
+                    // to one impression. Standalone requests still require unique ids.
+                    if matches!(profile, Profile::Unity | Profile::Vungle) {
+                        issue.severity = Severity::Warning;
+                    }
+                    issues.push(issue);
+                    continue;
+                }
+                Entry::Vacant(slot) => slot,
+            };
+            let pmp = imp.get("pmp").and_then(Value::as_object);
+            let private = pmp.is_some_and(|pmp| {
+                let flag = pmp.get("private_auction").or_else(|| {
+                    if dialect == Dialect::ProtoJson {
+                        pmp.get("privateAuction")
+                    } else {
+                        None
+                    }
+                });
+                flag.and_then(integer_value) == Some(1)
+                    || (dialect == Dialect::ProtoJson
+                        && flag.and_then(Value::as_bool) == Some(true))
+            });
+            let deals = pmp.map(|pmp| {
+                let items = pmp
+                    .get("deals")
                     .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|deal| deal.get("id").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                Deals::new(items, multiple_bids)
             });
 
             let native_assets = imp
@@ -160,20 +247,19 @@ impl<'a> RequestContext<'a> {
                 .map(|request| native::index_markup_request(&request))
                 .unwrap_or_default();
 
-            imps.insert(
-                imp_id,
-                ImpContext {
-                    banner: imp.contains_key("banner"),
-                    video: imp.contains_key("video"),
-                    audio: imp.contains_key("audio"),
-                    native: imp.contains_key("native"),
-                    native_assets,
-                    deal_ids,
-                },
-            );
+            entry.insert(Some(ImpContext {
+                banner: imp.contains_key("banner"),
+                video: imp.contains_key("video"),
+                audio: imp.contains_key("audio"),
+                native: imp.contains_key("native"),
+                native_assets,
+                private,
+                deals,
+            }));
         }
 
         Self {
+            dialect,
             id: request.get("id").and_then(Value::as_str),
             currencies: string_list(request.get("cur")),
             wseat: string_list(request.get("wseat")),
@@ -195,18 +281,26 @@ fn string_list(value: Option<&Value>) -> Option<Vec<&str>> {
         .map(|items| items.iter().filter_map(Value::as_str).collect())
 }
 
-/// Pass two: cross-checks over the already-validated response.
+fn has_priced_bid(response: &Map<String, Value>) -> bool {
+    response
+        .get("seatbid")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|seat| seat.get("bid").and_then(Value::as_array))
+        .flatten()
+        .any(|bid| bid.get("price").is_some_and(Value::is_number))
+}
+
+/// Cross-checks over the already-validated response.
 fn cross_validate(
     version: OpenRtbVersion,
-    dialect: Dialect,
-    profile: Profile,
     context: &RequestContext<'_>,
     response: &Map<String, Value>,
     issues: &mut Vec<Issue>,
 ) {
     let response_section = object_section(version, "BidResponse");
     let seatbid_section = object_section(version, "SeatBid");
-    let bid_section = object_section(version, "Bid");
 
     if let (Some(request_id), Some(response_id)) =
         (context.id, response.get("id").and_then(Value::as_str))
@@ -225,16 +319,22 @@ fn cross_validate(
         }
     }
 
-    if let (Some(allowed), Some(currency)) = (
-        context.currencies.as_deref(),
-        response.get("cur").and_then(Value::as_str),
-    ) {
-        if !allowed.is_empty() && !allowed.contains(&currency) {
+    if let Some(allowed) = context
+        .currencies
+        .as_deref()
+        .filter(|list| !list.is_empty())
+    {
+        let currency = match response.get("cur") {
+            Some(value) => value.as_str(),
+            None if has_priced_bid(response) => Some("USD"),
+            None => None,
+        };
+        if let Some(currency) = currency.filter(|cur| !allowed.contains(cur)) {
             issues.push(Issue {
                 id: String::from("openrtb.response.cur_not_allowed"),
                 severity: Severity::Error,
                 message: format!(
-                    "Response currency \"{currency}\" is not among the currencies the request \
+                    "Response currency {currency:?} is not among the currencies the request \
                      allows ({}).",
                     allowed.join(", ")
                 ),
@@ -280,184 +380,195 @@ fn cross_validate(
                 });
             }
         }
-
-        for (bid_index, bid) in seatbid
-            .get("bid")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            let Some(bid) = bid.as_object() else {
-                continue;
-            };
-            let bid_path = format!("seatbid[{seatbid_index}].bid[{bid_index}]");
-            cross_validate_bid(
-                dialect,
-                profile,
-                context,
-                bid,
-                &bid_path,
-                bid_section.as_deref(),
-                issues,
-            );
-        }
     }
 }
 
-fn cross_validate_bid(
-    dialect: Dialect,
-    profile: Profile,
-    context: &RequestContext<'_>,
-    bid: &Map<String, Value>,
-    bid_path: &str,
-    bid_section: Option<&str>,
-    issues: &mut Vec<Issue>,
-) {
-    let Some(impid) = bid.get("impid").and_then(Value::as_str) else {
-        // A missing impid is the single-payload walk's finding, not ours.
-        return;
-    };
+impl RequestContext<'_> {
+    pub(crate) fn check_bid(
+        &self,
+        seat: Option<&str>,
+        bid: &Map<String, Value>,
+        bid_path: &str,
+        section: &str,
+        markup: Option<&AdmMarkup>,
+        issues: &mut Vec<Issue>,
+    ) {
+        let dialect = self.dialect;
+        let Some(impid) = bid.get("impid").and_then(Value::as_str) else {
+            // A missing impid is the single-payload walk's finding, not ours.
+            return;
+        };
 
-    let Some(imp) = context.imps.get(impid) else {
-        issues.push(Issue {
-            id: String::from("openrtb.bid.impid_unknown"),
-            severity: Severity::Error,
-            message: format!(
-                "impid \"{impid}\" does not match the id of any Imp in the bid request."
-            ),
-            path: Some(format!("{bid_path}.impid")),
-            section: bid_section.map(String::from),
-        });
-        return;
-    };
+        let Some(imp) = self.imps.get(impid) else {
+            issues.push(Issue {
+                id: String::from("openrtb.bid.impid_unknown"),
+                severity: Severity::Error,
+                message: format!(
+                    "impid \"{impid}\" does not match the id of any Imp in the bid request."
+                ),
+                path: Some(format!("{bid_path}.impid")),
+                section: Some(section.to_owned()),
+            });
+            return;
+        };
 
-    if dialect == Dialect::ProtoJson && imp.native {
-        if let Some((field, source)) = native::proto_alternative(bid, false) {
-            if let Some(response) = source.as_object() {
+        let Some(imp) = imp else {
+            return;
+        };
+        let check_native = |response: &Map<String, Value>, field: &str, issues: &mut Vec<Issue>| {
+            let path = format!("{bid_path}.{field}");
+            if imp.native {
                 native::validate_response_against_request(
                     &imp.native_assets,
                     response,
-                    &format!("{bid_path}.{field}"),
+                    &path,
                     issues,
                 );
-            }
-        }
-    }
-
-    if let Some(mtype) = bid.get("mtype").and_then(integer_value) {
-        let (offered, media_label) = match mtype {
-            1 => (imp.banner, "banner"),
-            2 => (imp.video, "video"),
-            3 => (imp.audio, "audio"),
-            4 => (imp.native, "native"),
-            // Out-of-range mtype is the value-set check's finding.
-            _ => (true, ""),
-        };
-        if !offered {
-            issues.push(Issue {
-                id: String::from("openrtb.bid.mtype_not_offered"),
-                severity: Severity::Error,
-                message: format!(
-                    "mtype {mtype} declares {media_label} markup, but imp \"{impid}\" does not \
-                     offer a {media_label} subtype."
-                ),
-                path: Some(format!("{bid_path}.mtype")),
-                section: bid_section.map(String::from),
-            });
-        }
-    }
-
-    if let Some(adm) = bid.get("adm").and_then(Value::as_str) {
-        let adm_path = format!("{bid_path}.adm");
-        match classify_adm(adm) {
-            AdmMarkup::NativeJson if !imp.native => issues.push(Issue {
-                id: String::from("openrtb.bid.adm.media_type_mismatch"),
-                severity: Severity::Error,
-                message: format!(
-                    "adm is a native JSON payload, but imp \"{impid}\" does not offer a native \
-                     subtype."
-                ),
-                path: Some(adm_path.clone()),
-                section: bid_section.map(String::from),
-            }),
-            AdmMarkup::NativeJson if imp.native => {
-                if let Some(response) = native::parse_encoded_object(adm) {
-                    native::validate_response_against_request(
-                        &imp.native_assets,
-                        &response,
-                        &adm_path,
-                        issues,
-                    );
-                }
-            }
-            AdmMarkup::Vast if !imp.video && !imp.audio => issues.push(Issue {
-                id: String::from("openrtb.bid.adm.media_type_mismatch"),
-                severity: Severity::Error,
-                message: format!(
-                    "adm is VAST markup, but imp \"{impid}\" offers neither a video nor an \
-                     audio subtype."
-                ),
-                path: Some(adm_path.clone()),
-                section: bid_section.map(String::from),
-            }),
-            AdmMarkup::OtherMarkup | AdmMarkup::Other
-                if imp.native && !imp.banner && !imp.video && !imp.audio =>
-            {
+            } else {
                 issues.push(Issue {
+                    id: "openrtb.bid.adm.media_type_mismatch".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "{field} is native markup, but imp {impid:?} does not offer native."
+                    ),
+                    path: Some(path),
+                    section: Some(section.to_owned()),
+                });
+            }
+        };
+        let proto_native = if dialect == Dialect::ProtoJson {
+            native::proto_alternative(bid, false)
+        } else {
+            None
+        };
+        if let Some((field, Value::Object(response))) = proto_native {
+            check_native(response, field, issues);
+        }
+
+        if let Some(mtype) = bid.get("mtype").and_then(integer_value) {
+            let (offered, media_label) = match mtype {
+                1 => (imp.banner, "banner"),
+                2 => (imp.video, "video"),
+                3 => (imp.audio, "audio"),
+                4 => (imp.native, "native"),
+                // Out-of-range mtype is the value-set check's finding.
+                _ => (true, ""),
+            };
+            if !offered {
+                issues.push(Issue {
+                    id: String::from("openrtb.bid.mtype_not_offered"),
+                    severity: Severity::Error,
+                    message: format!(
+                        "mtype {mtype} declares {media_label} markup, but imp \"{impid}\" does not \
+                         offer a {media_label} subtype."
+                    ),
+                    path: Some(format!("{bid_path}.mtype")),
+                    section: Some(section.to_owned()),
+                });
+            }
+        }
+
+        if let Some(markup) = markup {
+            match markup {
+                AdmMarkup::NativeJson(field, response)
+                    if *field == "adm" || proto_native.is_none() =>
+                {
+                    check_native(response, field, issues);
+                }
+                AdmMarkup::Vast if !imp.video && !imp.audio => issues.push(Issue {
                     id: String::from("openrtb.bid.adm.media_type_mismatch"),
                     severity: Severity::Error,
                     message: format!(
-                        "imp \"{impid}\" offers only a native subtype, but adm is not a JSON \
-                         Native Markup Response."
+                        "adm is VAST markup, but imp \"{impid}\" offers neither a video nor an \
+                         audio subtype."
                     ),
-                    path: Some(adm_path),
-                    section: bid_section.map(String::from),
+                    path: Some(format!("{bid_path}.adm")),
+                    section: Some(section.to_owned()),
+                }),
+                AdmMarkup::OtherMarkup | AdmMarkup::Other
+                    if imp.native && !imp.banner && !imp.video && !imp.audio =>
+                {
+                    issues.push(Issue {
+                        id: String::from("openrtb.bid.adm.media_type_mismatch"),
+                        severity: Severity::Error,
+                        message: format!(
+                            "imp \"{impid}\" offers only a native subtype, but adm is not a JSON \
+                             Native Markup Response."
+                        ),
+                        path: Some(format!("{bid_path}.adm")),
+                        section: Some(section.to_owned()),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        imp.check_deal(impid, seat, bid, bid_path, section, issues);
+    }
+}
+
+impl ImpContext<'_> {
+    fn check_deal(
+        &self,
+        impid: &str,
+        seat: Option<&str>,
+        bid: &Map<String, Value>,
+        bid_path: &str,
+        section: &str,
+        issues: &mut Vec<Issue>,
+    ) {
+        let Some(dealid) = bid
+            .get("dealid")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            if self.private {
+                issues.push(Issue {
+                    id: "openrtb.bid.dealid_required".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Imp {impid:?} restricts bids to the listed deals. Specify dealid."
+                    ),
+                    path: Some(format!("{bid_path}.dealid")),
+                    section: Some(section.to_owned()),
                 });
             }
-            _ => {}
-        }
-    }
-
-    if !bid
-        .get("adm")
-        .and_then(Value::as_str)
-        .is_some_and(|markup| !markup.trim().is_empty())
-        && crate::profile::compat::adm_native(profile)
-        && !(dialect == Dialect::ProtoJson && native::proto_alternative(bid, false).is_some())
-    {
-        if let Some(response) = crate::profile::compat::native_bid(profile, bid) {
-            native::validate_response_against_request(
-                &imp.native_assets,
-                &response,
-                &format!("{bid_path}.adm_native"),
-                issues,
-            );
-        }
-    }
-
-    if let Some(dealid) = bid.get("dealid").and_then(Value::as_str) {
-        // Warning, not error: deals arranged out of band and applied at the
-        // exchange do legitimately reference ids absent from pmp.deals.
-        let known = match imp.deal_ids.as_deref() {
-            Some(deal_ids) => deal_ids.contains(&dealid),
-            None => false,
+            return;
         };
-        if !known {
-            let detail = if imp.deal_ids.is_some() {
-                format!("is not among the deals imp \"{impid}\" enumerates in its pmp object")
+        let Some(deal) = self.deals.as_ref().and_then(|deals| deals.get(dealid)) else {
+            // Only open auctions can legitimately use out-of-band deals.
+            let detail = if self.deals.is_some() {
+                format!("is not among the deals imp {impid:?} enumerates in its pmp object")
             } else {
-                format!("cannot be resolved, because imp \"{impid}\" carries no pmp object at all")
+                format!("cannot be resolved, because imp {impid:?} carries no pmp object at all")
             };
             issues.push(Issue {
-                id: String::from("openrtb.bid.dealid_unknown"),
-                severity: Severity::Warning,
-                message: format!(
-                    "dealid \"{dealid}\" {detail}; verify the deal was arranged out of band."
-                ),
+                id: "openrtb.bid.dealid_unknown".into(),
+                severity: if self.private {
+                    Severity::Error
+                } else {
+                    Severity::Warning
+                },
+                message: if self.private {
+                    format!("dealid {dealid:?} {detail}. Only listed deals are eligible.")
+                } else {
+                    format!("dealid {dealid:?} {detail}; verify the deal was arranged out of band.")
+                },
                 path: Some(format!("{bid_path}.dealid")),
-                section: bid_section.map(String::from),
+                section: Some(section.to_owned()),
             });
+            return;
+        };
+        if let (Some(seat), Some(allowed)) = (seat, deal.get("wseat").and_then(Value::as_array)) {
+            if !allowed.is_empty() && !allowed.iter().any(|value| value.as_str() == Some(seat)) {
+                issues.push(Issue {
+                    id: "openrtb.bid.deal_seat_not_allowed".into(),
+                    severity: Severity::Error,
+                    message: format!("Seat {seat:?} is not allowed to bid on deal {dealid:?}."),
+                    path: Some(format!("{bid_path}.dealid")),
+                    section: Some(section.to_owned()),
+                });
+            }
         }
     }
 }

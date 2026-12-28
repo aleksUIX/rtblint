@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.15.1 (2026-12-28)
+
+### Dependencies
+
+- Refresh `tokio`, `mimalloc`, and `jsonschema` lockfile pins.
+
 ## 0.15.0 (2026-12-26)
 
 ### Fixed

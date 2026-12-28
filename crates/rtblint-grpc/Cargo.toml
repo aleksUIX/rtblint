@@ -44,7 +44,7 @@ sha2 = "0.11"
 prometheus = { version = "0.14", default-features = false }
 
 # Fast allocator. Validation is allocation-heavy under concurrency.
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 
 [build-dependencies]
 tonic-prost-build = "0.14"
